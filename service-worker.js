@@ -1,102 +1,101 @@
-// Basic, robust service worker to enable offline support for HoB Tools
-// - Precaches build assets listed in CRA's asset-manifest.json
-// - Caches runtime GET requests (cache-first strategy)
-// - Falls back to cached index.html for SPA navigations when offline
+// Offline support. scripts/postbuild.js fills in the two placeholders below,
+// so every build gets its own cache.
+const BUILD_ID = "2a7d4ec4aea3";
+const ENTRYPOINTS = ["/static/css/main.d5fbc78a.css","/static/js/main.a353fde9.js"];
 
-const CACHE_NAME = 'hob-tools-v3';
-const CORE_URLS = [
-  '/',
-  '/index.html',
-  '/manifest.json',
-  '/favicon.ico',
-  '/logo192.svg',
-  '/logo512.svg',
-];
+const CACHE_PREFIX = 'hob-tools-';
+const CACHE_NAME = `${CACHE_PREFIX}${BUILD_ID}`;
+const APP_SHELL = '/index.html';
 
-async function precacheFromManifest(cache) {
-  try {
-    const res = await fetch('/asset-manifest.json', { cache: 'no-store' });
-    if (!res.ok) return;
-    const manifest = await res.json();
-    const files = manifest && manifest.files ? Object.values(manifest.files) : [];
-    const urls = [...CORE_URLS, ...files].filter(Boolean);
-    await cache.addAll(urls);
-  } catch (err) {
-    // If manifest fetch fails, at least cache core URLs
-    await cache.addAll(CORE_URLS);
+async function precache() {
+  const cache = await caches.open(CACHE_NAME);
+  // Skip the HTTP cache: it can still hold the page of the previous build.
+  const page = await fetch(APP_SHELL, { cache: 'reload' });
+  const html = page.ok ? await page.clone().text() : '';
+  if (!ENTRYPOINTS.every((url) => html.includes(url))) {
+    // The browser keeps the current service worker and retries on a later visit.
+    throw new Error(`${APP_SHELL} does not belong to build ${BUILD_ID}`);
   }
+  await cache.addAll(ENTRYPOINTS);
+  await cache.put(APP_SHELL, page);
+}
+
+// Runs when this worker opens a page, not when it activates: at activation, a page
+// that the previous worker just opened offline may still need files from the old cache.
+async function deleteOldCaches() {
+  const names = await caches.keys();
+  // One of these can belong to a newer worker that is about to take over.
+  if (self.registration.installing || self.registration.waiting) return;
+  await Promise.all(
+    names
+      .filter((name) => name.startsWith(CACHE_PREFIX) && name !== CACHE_NAME)
+      .map((name) => caches.delete(name))
+  );
 }
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    (async () => {
-      const cache = await caches.open(CACHE_NAME);
-      await precacheFromManifest(cache);
-      // Activate SW immediately
-      self.skipWaiting();
-    })()
-  );
+  event.waitUntil(precache().then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    (async () => {
-      // Remove old caches
-      const keys = await caches.keys();
-      await Promise.all(
-        keys.map((key) => (key !== CACHE_NAME ? caches.delete(key) : Promise.resolve()))
-      );
-      // Take control of uncontrolled clients
-      await self.clients.claim();
-    })()
-  );
+  event.waitUntil(self.clients.claim());
 });
+
+async function openPage(request) {
+  try {
+    // Revalidate, so a page from the HTTP cache never asks for files that a deploy removed.
+    return await fetch(request.url, {
+      cache: 'no-cache',
+      credentials: 'same-origin',
+      redirect: 'manual',
+    });
+  } catch (err) {
+    const cache = await caches.open(CACHE_NAME);
+    return (await cache.match(APP_SHELL)) || Response.error();
+  }
+}
+
+async function fetchAndCache(event, cache) {
+  const response = await fetch(event.request);
+  if (response.status === 200) {
+    event.waitUntil(cache.put(event.request, response.clone()));
+  }
+  return response;
+}
+
+async function cacheFirst(event) {
+  const cache = await caches.open(CACHE_NAME);
+  const cached = await cache.match(event.request);
+  if (cached) return cached;
+  // Look in the cache of the previous build too, and keep what is still in use.
+  const previous = await caches.match(event.request);
+  if (!previous) return fetchAndCache(event, cache);
+  event.waitUntil(cache.put(event.request, previous.clone()));
+  return previous;
+}
+
+async function networkFirst(event) {
+  const cache = await caches.open(CACHE_NAME);
+  try {
+    return await fetchAndCache(event, cache);
+  } catch (err) {
+    return (await cache.match(event.request)) || Response.error();
+  }
+}
 
 self.addEventListener('fetch', (event) => {
   const { request } = event;
-  // Only handle GET requests
-  if (request.method !== 'GET') return;
+  const url = new URL(request.url);
+  // Everything not handled here, such as API calls, goes straight to the network.
+  if (request.method !== 'GET' || url.origin !== self.location.origin) return;
 
-  // Handle SPA navigations: serve cached index.html as fallback
   if (request.mode === 'navigate') {
-    event.respondWith(
-      (async () => {
-        try {
-          // Try network first to get latest page
-          const networkResponse = await fetch(request);
-          return networkResponse;
-        } catch (err) {
-          // Offline: return cached index.html
-          const cache = await caches.open(CACHE_NAME);
-          const cached = await cache.match('/index.html');
-          return cached || Response.error();
-        }
-      })()
-    );
-    return;
+    event.respondWith(openPage(request));
+    event.waitUntil(deleteOldCaches());
+  } else if (url.pathname.startsWith('/static/')) {
+    // The build puts a content hash in every file name under /static/.
+    if (!url.pathname.endsWith('.map')) event.respondWith(cacheFirst(event));
+  } else if (['manifest', 'image'].includes(request.destination)) {
+    event.respondWith(networkFirst(event));
   }
-
-  // For other GET requests, use cache-first with runtime caching
-  event.respondWith(
-    (async () => {
-      const cache = await caches.open(CACHE_NAME);
-      const cached = await cache.match(request);
-      if (cached) return cached;
-      try {
-        const response = await fetch(request);
-        // Only cache successful, basic (same-origin) responses
-        if (response && response.status === 200 && response.type === 'basic') {
-          cache.put(request, response.clone());
-        }
-        return response;
-      } catch (err) {
-        // If network fails, try a core fallback for documents
-        if (request.destination === 'document') {
-          const fallback = await cache.match('/index.html');
-          return fallback || Response.error();
-        }
-        return Response.error();
-      }
-    })()
-  );
 });

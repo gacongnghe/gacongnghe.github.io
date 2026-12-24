@@ -1,7 +1,7 @@
 // Offline support. scripts/postbuild.js fills in the two placeholders below,
 // so every build gets its own cache.
-const BUILD_ID = "07961ec66224";
-const ENTRYPOINTS = ["/static/css/main.6cd617fd.css","/static/js/main.927c1ecb.js"];
+const BUILD_ID = "c7862e496e77";
+const ENTRYPOINTS = ["/static/css/main.f37a8a95.css","/static/js/main.8f1aebb8.js"];
 
 const CACHE_PREFIX = 'hob-tools-';
 const CACHE_NAME = `${CACHE_PREFIX}${BUILD_ID}`;
